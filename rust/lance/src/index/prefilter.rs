@@ -478,9 +478,16 @@ impl PreFilter for DatasetPreFilter {
 
 #[cfg(test)]
 mod test {
+    use std::future;
+    use std::time::Duration;
+
+    use arrow_array::types::Int32Type;
+    use lance_datagen::{BatchCount, RowCount, array, gen_batch};
     use lance_select::RowSetOps;
     use lance_testing::datagen::{BatchGenerator, IncrementingInt32};
     use rstest::rstest;
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
 
     use crate::dataset::WriteParams;
     use crate::session::Session;
@@ -535,6 +542,84 @@ mod test {
             deletions_missing_frags,
             only_missing_frags,
         }
+    }
+
+    struct LifecycleFilterLoader {
+        started: Option<oneshot::Sender<()>>,
+        resume: oneshot::Receiver<()>,
+        resumed: Option<oneshot::Sender<()>>,
+        dropped: Option<oneshot::Sender<()>>,
+    }
+
+    #[async_trait]
+    impl FilterLoader for LifecycleFilterLoader {
+        async fn load(mut self: Box<Self>) -> Result<RowAddrMask> {
+            self.started.take().unwrap().send(()).unwrap();
+            (&mut self.resume).await.unwrap();
+            self.resumed.take().unwrap().send(()).unwrap();
+            future::pending().await
+        }
+    }
+
+    impl Drop for LifecycleFilterLoader {
+        fn drop(&mut self) {
+            let _ = self.dropped.take().unwrap().send(());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_prefilter_last_owner_cancels_filter_loader() {
+        let data = gen_batch()
+            .col("x", array::step::<Int32Type>())
+            .into_reader_rows(RowCount::from(6), BatchCount::from(1));
+        let dataset = Dataset::write(
+            data,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 3,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 2);
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        let (resumed_tx, resumed_rx) = oneshot::channel();
+        let (dropped_tx, mut dropped_rx) = oneshot::channel();
+        let prefilter = Arc::new(DatasetPreFilter::new(
+            Arc::new(dataset),
+            &[],
+            Some(Box::new(LifecycleFilterLoader {
+                started: Some(started_tx),
+                resume: resume_rx,
+                resumed: Some(resumed_tx),
+                dropped: Some(dropped_tx),
+            })),
+        ));
+        let remaining = prefilter.clone();
+        timeout(Duration::from_secs(1), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        drop(prefilter);
+        resume_tx.send(()).unwrap();
+        timeout(Duration::from_secs(1), resumed_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            dropped_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+
+        drop(remaining);
+        timeout(Duration::from_secs(1), dropped_rx)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
